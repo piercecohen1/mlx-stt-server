@@ -38,7 +38,9 @@ from uvicorn.server import Server as _UvicornServer
 import mlx.core as mx
 from mlx_audio.stt import load as load_stt_model
 
-DEFAULT_MODEL = "CohereLabs/cohere-transcribe-03-2026"
+# Cohere Transcribe 2 (2B). scripts/stt-server keeps short names for this
+# and other models; `stt-server --model <name>` switches between them.
+DEFAULT_MODEL = "mlx-community/cohere-transcribe-2.0-bf16"
 
 # Port 8765 is a common default for ad-hoc dev servers (notably
 # `python -m http.server`); picking something further up the range avoids
@@ -54,11 +56,15 @@ _START_TIME = time.time()
 # and each gets its turn at the semaphore.
 _generate_semaphore = asyncio.Semaphore(1)
 
+# The one model this process serves, fixed at startup (--model or
+# MLX_STT_MODEL). Serving a different model means restarting the server.
+_model_id: str = os.environ.get("MLX_STT_MODEL", DEFAULT_MODEL)
+_preload = os.environ.get("MLX_STT_NO_PRELOAD", "").lower() not in (
+    "1", "true", "yes",
+)
+
 _model_cache: dict = {}
-_model_accepts_language: dict = {}
-_preload_model: Optional[str] = os.environ.get("MLX_STT_MODEL", DEFAULT_MODEL)
-if os.environ.get("MLX_STT_NO_PRELOAD", "").lower() in ("1", "true", "yes"):
-    _preload_model = None
+_model_generate_params: dict = {}
 
 
 def get_model(model_id: str):
@@ -67,10 +73,10 @@ def get_model(model_id: str):
         t0 = time.time()
         model = load_stt_model(model_id)
         try:
-            sig = inspect.signature(model.generate)
-            _model_accepts_language[model_id] = "language" in sig.parameters
+            params = set(inspect.signature(model.generate).parameters)
         except (ValueError, TypeError):
-            _model_accepts_language[model_id] = False
+            params = set()
+        _model_generate_params[model_id] = params
         _model_cache[model_id] = model
         print(
             f"[mlx-stt-server] loaded {model_id} in {time.time() - t0:.1f}s",
@@ -344,7 +350,7 @@ def _log_request_start(req_no, filename, nbytes, lang, fmt, resident):
         + "\n  " + _c("96;1", "◂ audio   ") + f"{filename or 'upload'}  "
         + _c("90", "·") + f" {_human_size(nbytes)}  "
         + _c("90", "·") + f" {lang}/{fmt}"
-        + "\n  " + _c("90", "· model   ") + DEFAULT_MODEL
+        + "\n  " + _c("90", "· model   ") + _model_id
         + _c("90", f"  ({state} · Apple GPU / MLX)")
         + "\n  " + _c("93", "· transcribing…"),
         flush=True,
@@ -453,12 +459,12 @@ async def lifespan(app: FastAPI):
         flush=True,
     )
     print(f"auth: {'enabled' if _API_KEY else 'disabled'}", flush=True)
-    if _preload_model:
+    if _preload:
         try:
-            get_model(_preload_model)
+            get_model(_model_id)
         except Exception as e:
             print(
-                f"[mlx-stt-server] failed to preload {_preload_model}: {e}",
+                f"[mlx-stt-server] failed to preload {_model_id}: {e}",
                 file=sys.stderr,
                 flush=True,
             )
@@ -490,17 +496,15 @@ async def healthz():
 
 @app.get("/v1/models")
 async def list_models():
-    ids = sorted({DEFAULT_MODEL, *_model_cache.keys()})
     return {
         "object": "list",
         "data": [
             {
-                "id": mid,
+                "id": _model_id,
                 "object": "model",
                 "created": int(time.time()),
                 "owned_by": "mlx-audio",
             }
-            for mid in ids
         ],
     }
 
@@ -521,11 +525,11 @@ async def create_transcription(
     Supported response_format values: json, text, verbose_json, srt, vtt.
 
     The `model` form field is accepted for client compatibility but IGNORED:
-    the server only ever runs DEFAULT_MODEL. Accepting arbitrary model IDs
-    would let an authenticated client trigger code execution via mlx-audio
-    backends that pass trust_remote_code=True to transformers.from_pretrained.
-    `prompt` and `temperature` are similarly ignored (the Cohere model
-    doesn't expose them).
+    the server only ever runs the model it was started with. Accepting
+    arbitrary model IDs would let an authenticated client trigger code
+    execution via mlx-audio backends that pass trust_remote_code=True to
+    transformers.from_pretrained. `prompt` and `temperature` are similarly
+    ignored (the Cohere models don't expose them).
     """
     lang = (language or "en").lower()
     req_no = next(_req_counter)
@@ -548,14 +552,14 @@ async def create_transcription(
         finally:
             tmp.close()
 
-        resident = DEFAULT_MODEL in _model_cache
+        resident = _model_id in _model_cache
         _log_request_start(
             req_no, file.filename, upload_bytes, lang,
             (response_format or "json").lower(), resident,
         )
 
         try:
-            stt_model = get_model(DEFAULT_MODEL)
+            stt_model = get_model(_model_id)
         except Exception as e:
             print(
                 f"[mlx-stt-server] load failed: {type(e).__name__}: {str(e)[:200]!r}",
@@ -563,7 +567,15 @@ async def create_transcription(
                 flush=True,
             )
             raise HTTPException(status_code=400, detail="Model unavailable")
-        accepts_language = _model_accepts_language.get(DEFAULT_MODEL, False)
+        params = _model_generate_params[_model_id]
+        gen_kwargs = {}
+        if "language" in params:
+            gen_kwargs["language"] = lang
+        if "transcript_mode" in params:
+            # Cohere Transcribe 2: "clean" leaves out fillers ("uh") and
+            # repeated words, which is what dictation wants. The model's own
+            # default, "verbatim", keeps them.
+            gen_kwargs["transcript_mode"] = "clean"
 
         try:
             # Serialize model.generate calls (MLX + GPU state is not
@@ -572,12 +584,9 @@ async def create_transcription(
             async with _generate_semaphore:
                 t0 = time.time()
                 try:
-                    if accepts_language:
-                        result = await asyncio.to_thread(
-                            stt_model.generate, tmp_path, language=lang
-                        )
-                    else:
-                        result = await asyncio.to_thread(stt_model.generate, tmp_path)
+                    result = await asyncio.to_thread(
+                        stt_model.generate, tmp_path, **gen_kwargs
+                    )
                 finally:
                     # Release MLX's Metal buffer cache after every request.
                     # The cache is bounded only by a default limit near total
@@ -623,7 +632,7 @@ async def create_translation(
     response_format: str = Form("json"),
     temperature: Optional[float] = Form(None),
 ):
-    """OpenAI translations endpoint — Cohere Transcribe is ASR-only, so this
+    """OpenAI translations endpoint — the Cohere models are ASR-only, so this
     forwards to transcription with language='en' so clients that default to
     the translations endpoint still get a usable result."""
     return await create_transcription(
@@ -637,14 +646,14 @@ async def create_translation(
 
 
 def main():
-    global _preload_model, _LOG_TRANSCRIPTS, _LOG_VERBOSE
+    global _model_id, _preload, _LOG_TRANSCRIPTS, _LOG_VERBOSE
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     parser.add_argument(
         "--model",
-        default=DEFAULT_MODEL,
-        help=f"Model to preload at startup (default: {DEFAULT_MODEL}).",
+        default=_model_id,
+        help=f"mlx-audio STT model to serve (default: {DEFAULT_MODEL}).",
     )
     parser.add_argument(
         "--no-preload",
@@ -668,7 +677,9 @@ def main():
     )
     args = parser.parse_args()
 
-    _preload_model = None if args.no_preload else args.model
+    _model_id = args.model
+    if args.no_preload:
+        _preload = False
     if args.require_key:
         os.environ["MLX_STT_REQUIRE_KEY"] = "1"
     if args.log_transcripts:

@@ -1,4 +1,5 @@
-mlx-audio[stt,server]
+# 0.6.10 is the first mlx-audio release that can load Cohere Transcribe 2.
+mlx-audio[stt,server]>=0.6.10
 fastapi>=0.95.0
 uvicorn>=0.22.0
 python-multipart>=0.0.22

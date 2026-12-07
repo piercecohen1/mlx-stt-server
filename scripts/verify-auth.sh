@@ -192,7 +192,7 @@ assert_code 401 http://127.0.0.1:18765/v1/audio/translations \
 curl -fsS -K "$AUTH_CONF" -X POST \
     http://127.0.0.1:18765/v1/audio/transcriptions \
     -F "file=@$AUDIO" \
-    -F "model=CohereLabs/cohere-transcribe-03-2026" \
+    -F "model=mlx-community/cohere-transcribe-2.0-bf16" \
     -F "language=en" >/dev/null && echo "OK:   real transcription"
 
 # ---------------------------------------------------------------------------

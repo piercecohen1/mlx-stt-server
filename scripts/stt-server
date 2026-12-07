@@ -4,14 +4,22 @@
 # Usage (both forms work):
 #   stt-server --start | --stop | --restart | --status | --logs
 #   stt-server   start |   stop |   restart |   status |   logs
+#   stt-server --model [name]    show the model, or switch to another one
 #
 # Backgrounds the server via nohup so it survives terminal close. PID is
 # tracked in $PID_FILE; stdout/stderr append to $LOG_FILE.
 #
+# The server holds one model in memory. `--model <name>` saves the choice
+# to $MODEL_FILE and restarts a running server on it. <name> is a short
+# name from resolve_model() below or a Hugging Face repo ID. Every model
+# you have used stays in the Hugging Face cache, so switching back does
+# not download again.
+#
 # Env overrides:
 #   STT_SERVER_PORT       default: 18765
 #   STT_SERVER_PYTHON     default: repo .venv/bin/python if present, else `python`
-#   STT_SERVER_MODEL      default: (server.py default, currently Cohere Transcribe)
+#   STT_SERVER_MODEL      default: unset; when set, wins over $MODEL_FILE
+#   STT_SERVER_MODEL_FILE default: ~/.config/mlx-stt-server/model
 #   STT_SERVER_PID_FILE   default: ~/.cache/mlx-stt-server/server.pid
 #   STT_SERVER_LOG_FILE   default: ~/.cache/mlx-stt-server/server.log
 #   STT_SERVER_ENV_FILE   default: ~/.config/mlx-stt-server/env
@@ -75,15 +83,39 @@ else
     PYTHON_BIN="python"
 fi
 
-EXTRA_ARGS=()
+# Short model names. A name containing "/" is a Hugging Face repo ID and
+# is passed to the server unchanged, so any mlx-audio STT model works
+# without an entry here.
+MODEL_NAMES="cohere-2, cohere-1"
+resolve_model() {
+    case "$1" in
+        cohere-2) echo "mlx-community/cohere-transcribe-2.0-bf16" ;;
+        cohere-1) echo "CohereLabs/cohere-transcribe-03-2026" ;;
+        */*)      echo "$1" ;;
+        *)        return 1 ;;
+    esac
+}
+
+MODEL_FILE="${STT_SERVER_MODEL_FILE:-$HOME/.config/mlx-stt-server/model}"
 if [[ -n "${STT_SERVER_MODEL:-}" ]]; then
-    EXTRA_ARGS+=(--model "$STT_SERVER_MODEL")
+    MODEL_NAME="$STT_SERVER_MODEL"
+elif [[ -s "$MODEL_FILE" ]]; then
+    MODEL_NAME="$(head -n 1 "$MODEL_FILE")"
+else
+    MODEL_NAME="cohere-2"
 fi
+
+EXTRA_ARGS=()
 if [[ "${MLX_STT_REQUIRE_KEY:-}" == "1" ]]; then
     EXTRA_ARGS+=(--require-key)
 fi
 
 mkdir -p "$(dirname "$PID_FILE")" "$(dirname "$LOG_FILE")"
+
+unknown_model() {
+    echo "stt-server: unknown model '$1'" >&2
+    echo "stt-server: use one of: $MODEL_NAMES, or a Hugging Face repo ID such as mlx-community/whisper-large-v3-turbo" >&2
+}
 
 is_server_process() {
     local pid="$1" command cwd
@@ -122,11 +154,17 @@ cmd_start() {
         return 0
     fi
     clear_stale_pid_file
+    local model_id
+    if ! model_id="$(resolve_model "$MODEL_NAME")"; then
+        unknown_model "$MODEL_NAME"
+        return 1
+    fi
     echo "stt-server: starting on :$PORT"
+    echo "stt-server:   model:  $model_id"
     echo "stt-server:   python: $PYTHON_BIN"
     echo "stt-server:   log:    $LOG_FILE"
     cd "$REPO_DIR"
-    nohup "$PYTHON_BIN" server.py --port "$PORT" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} >> "$LOG_FILE" 2>&1 &
+    nohup "$PYTHON_BIN" server.py --port "$PORT" --model "$model_id" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} >> "$LOG_FILE" 2>&1 &
     local pid=$!
     disown "$pid" 2>/dev/null || true
     echo "$pid" > "$PID_FILE"
@@ -159,9 +197,10 @@ cmd_stop() {
 
 cmd_status() {
     if is_running; then
-        local pid
+        local pid model
         pid="$(cat "$PID_FILE")"
-        echo "stt-server: running pid $pid on :$PORT"
+        model="$(ps -ww -p "$pid" -o command= | sed -n 's/.* --model \([^ ]*\).*/\1/p')"
+        echo "stt-server: running pid $pid on :$PORT${model:+, model $model}"
         if curl -sf "http://127.0.0.1:$PORT/healthz" >/dev/null 2>&1; then
             echo "stt-server: health OK"
         else
@@ -180,6 +219,31 @@ cmd_restart() {
     cmd_start
 }
 
+cmd_model() {
+    local name="${1:-}"
+    if [[ -z "$name" ]]; then
+        echo "stt-server: model is $MODEL_NAME ($(resolve_model "$MODEL_NAME" || echo "unknown name"))"
+        echo "stt-server: switch with --model <name>: $MODEL_NAMES, or a Hugging Face repo ID"
+        return 0
+    fi
+    if ! resolve_model "$name" >/dev/null; then
+        unknown_model "$name"
+        return 2
+    fi
+    mkdir -p "$(dirname "$MODEL_FILE")"
+    echo "$name" > "$MODEL_FILE"
+    echo "stt-server: model set to $name"
+    if [[ -n "${STT_SERVER_MODEL:-}" ]]; then
+        echo "stt-server: STT_SERVER_MODEL=$STT_SERVER_MODEL is set and still wins; unset it to use $name" >&2
+        return 0
+    fi
+    MODEL_NAME="$name"
+    if is_running; then
+        cmd_restart
+        echo "stt-server: the first use of a model downloads it; watch progress with --logs"
+    fi
+}
+
 cmd_logs() {
     if [[ ! -f "$LOG_FILE" ]]; then
         echo "stt-server: no log at $LOG_FILE"
@@ -191,9 +255,14 @@ cmd_logs() {
 usage() {
     cat >&2 <<EOF
 usage: stt-server {--start|--stop|--restart|--status|--logs}
+       stt-server --model [name]
 
 Start/stop/inspect the mlx-stt-server. Flag form (--start) and bare form
 (start) are both accepted.
+
+--model shows the model the server uses. --model <name> switches to
+another one and restarts a running server. <name> is one of:
+$MODEL_NAMES, or a Hugging Face repo ID.
 
 See README.md for installation and the "Remote access" section for
 bearer-token auth setup.
@@ -207,6 +276,7 @@ case "${1:-}" in
     --status|status)   cmd_status ;;
     --restart|restart) cmd_restart ;;
     --logs|logs)       cmd_logs ;;
+    --model|model)     cmd_model "${2:-}" ;;
     -h|--help|help)    usage ;;
     *)                 usage ;;
 esac

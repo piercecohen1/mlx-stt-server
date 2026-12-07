@@ -7,18 +7,21 @@ dictation clients, transcription tools, and `openai` SDK wrappers call,
 so you can point any OpenAI-compatible client at `http://127.0.0.1:18765`
 and run inference locally on an M-series Mac with no cloud round-trip.
 
-Default model is [Cohere Transcribe
-(`CohereLabs/cohere-transcribe-03-2026`)](https://huggingface.co/CohereLabs/cohere-transcribe-03-2026),
-a 2B-parameter multilingual ASR model, but **any mlx-audio STT model**
-works via `--model` — Whisper, Parakeet, Qwen3-ASR, Voxtral, Canary,
-Moonshine, etc.
+Default model is [Cohere Transcribe 2
+(`mlx-community/cohere-transcribe-2.0-bf16`)](https://huggingface.co/mlx-community/cohere-transcribe-2.0-bf16),
+the MLX build of Cohere's 2B-parameter multilingual ASR model
+[`CohereLabs/cohere-transcribe-2.0`](https://huggingface.co/CohereLabs/cohere-transcribe-2.0).
+**Any mlx-audio STT model** works via `--model` — the first Cohere
+Transcribe, Whisper, Parakeet, Qwen3-ASR, Voxtral, Canary, Moonshine,
+etc. See [Switch models](#switch-models).
 
 ## Requirements
 
 - macOS on Apple Silicon (M1 or newer)
 - Python 3.10+
 - ~5 GB free disk for the default Cohere model (downloaded on first run)
-- A Hugging Face account with access to the model you want to use
+- A Hugging Face account, only for gated models such as the first Cohere
+  Transcribe
 
 ## Install
 
@@ -38,11 +41,11 @@ pip install -r requirements.txt
 
 ### Hugging Face authentication
 
-The default model (`CohereLabs/cohere-transcribe-03-2026`) is a **gated**
-model on Hugging Face — you need an HF account, you need to accept the
-model's terms on its page, and you need a token available to
-`huggingface_hub`. Whisper and some other mlx-audio models are public and
-don't require this step.
+The default model is public and needs no login. The first Cohere
+Transcribe (`CohereLabs/cohere-transcribe-03-2026`, short name `cohere-1`)
+is a **gated** model on Hugging Face — you need an HF account, you need
+to accept the model's terms on its page, and you need a token available
+to `huggingface_hub`:
 
 ```bash
 # Option A: interactive login (browser + paste token)
@@ -55,9 +58,8 @@ export HF_TOKEN="hf_xxx..."
 echo 'export HF_TOKEN="hf_xxx..."' >> ~/.zshrc
 ```
 
-If you skip this, the first request to load Cohere Transcribe will fail
-with a 401 from Hugging Face. You can swap to a non-gated model with
-`--model`, e.g. `--model mlx-community/whisper-large-v3-turbo`.
+Without a token, loading a gated model fails with a 401 from Hugging
+Face.
 
 ## Run
 
@@ -70,8 +72,8 @@ python server.py --no-preload          # load on first request instead
 python server.py --model mlx-community/whisper-large-v3-turbo
 ```
 
-The first run downloads the model from Hugging Face (~4 GB for Cohere
-Transcribe). Subsequent runs load from the local HF cache in ~1 second.
+The first run downloads the model from Hugging Face (~4.3 GB for Cohere
+Transcribe 2). Subsequent runs load from the local HF cache in ~1 second.
 
 ### Background with shell alias (recommended for dictation)
 
@@ -101,6 +103,36 @@ The wrapper sources `~/.config/mlx-stt-server/env` (if present) at the
 top of the script, so you can set `STT_SERVER_PORT`, `STT_SERVER_MODEL`,
 `STT_SERVER_PYTHON`, or any `MLX_STT_*` server-side variable in one
 place.
+
+### Switch models
+
+The server keeps one model in memory. To change it:
+
+```bash
+stt-server --model             # show the model in use
+stt-server --model cohere-1    # switch, restarting the server if it is up
+stt-server --model cohere-2    # switch back
+stt-server --model mlx-community/whisper-large-v3-turbo
+```
+
+| Name       | Model                                                          |
+| ---        | ---                                                            |
+| `cohere-2` | `mlx-community/cohere-transcribe-2.0-bf16` (default)           |
+| `cohere-1` | `CohereLabs/cohere-transcribe-03-2026`                         |
+
+Anything containing a `/` is used as a Hugging Face repo ID, so every
+mlx-audio STT model works without a short name. The names are defined
+in `resolve_model()` in `scripts/stt-server`.
+
+The choice is saved in `~/.config/mlx-stt-server/model` and survives
+restarts and logins. Downloaded models stay in the Hugging Face cache
+(`~/.cache/huggingface/hub`), so switching back to one is a restart
+with no download. `STT_SERVER_MODEL`, when set, takes precedence over
+the saved choice.
+
+Clients don't need to change anything when you switch: the server
+ignores the `model` field of a request and always answers with the
+model it is running.
 
 ### Start automatically at login
 
@@ -141,7 +173,7 @@ client = OpenAI(
 )
 with open("audio.wav", "rb") as f:
     result = client.audio.transcriptions.create(
-        model="CohereLabs/cohere-transcribe-03-2026",
+        model="mlx-community/cohere-transcribe-2.0-bf16",
         file=f,
     )
 print(result.text)
@@ -152,7 +184,7 @@ print(result.text)
 ```bash
 curl -X POST http://127.0.0.1:18765/v1/audio/transcriptions \
   -F "file=@samples/test.m4a" \
-  -F "model=CohereLabs/cohere-transcribe-03-2026" \
+  -F "model=mlx-community/cohere-transcribe-2.0-bf16" \
   -F "language=en" \
   -F "response_format=json"
 ```
@@ -163,7 +195,7 @@ curl -X POST http://127.0.0.1:18765/v1/audio/transcriptions \
 | ---                  | ---                                         |
 | Base URL / Endpoint  | `http://127.0.0.1:18765`                     |
 | API Key              | any non-empty string (e.g. `local`)         |
-| Model                | `CohereLabs/cohere-transcribe-03-2026`      |
+| Model                | any non-empty string (the server ignores it) |
 
 Some clients require the full `/v1` suffix (e.g. `http://127.0.0.1:18765/v1`),
 some append it automatically — if one form 404s, try the other.
@@ -173,8 +205,11 @@ some append it automatically — if one form 404s, try the other.
 - `POST /v1/audio/transcriptions` — multipart form-data
   - `file` — audio file; any format mlx-audio / librosa can read
     (wav, mp3, m4a, flac, ogg, ...)
-  - `model` — any mlx-audio STT model ID
-  - `language` — ISO-639-1 code (default `en`)
+  - `model` — accepted for client compatibility and ignored; the
+    server runs the model chosen with `stt-server --model`
+  - `language` — ISO-639-1 code (default `en`). Cohere Transcribe 2 also
+    takes `auto` to detect the language, which Cohere recommends only
+    for clips of 4 seconds or longer.
   - `response_format` — `json` (default), `text`, `verbose_json`, `srt`, `vtt`
   - `prompt`, `temperature` — accepted for client compatibility but
     ignored by the default Cohere model (it has no prompt slot). Whisper
@@ -184,7 +219,8 @@ some append it automatically — if one form 404s, try the other.
   `language=en`. Cohere Transcribe is ASR-only, not a translator; this
   endpoint exists so clients that default to `/translations` still get
   something usable.
-- `GET /v1/models` — lists loaded + default models in OpenAI format.
+- `GET /v1/models` — lists the model the server is running, in OpenAI
+  format.
 - `GET /healthz` — plaintext `ok` (used by the wrapper's health probe).
 
 ## Smoke test
@@ -198,7 +234,7 @@ curl http://127.0.0.1:18765/v1/models
 
 curl -X POST http://127.0.0.1:18765/v1/audio/transcriptions \
   -F "file=@samples/test.m4a" \
-  -F "model=CohereLabs/cohere-transcribe-03-2026" \
+  -F "model=mlx-community/cohere-transcribe-2.0-bf16" \
   -F "language=en"
 ```
 
@@ -233,7 +269,7 @@ Clients send the token in the `Authorization` header:
 curl -X POST https://your-host/v1/audio/transcriptions \
   -H "Authorization: Bearer $(cat ~/.config/mlx-stt-server/api-key)" \
   -F "file=@samples/test.m4a" \
-  -F "model=CohereLabs/cohere-transcribe-03-2026"
+  -F "model=mlx-community/cohere-transcribe-2.0-bf16"
 ```
 
 `/healthz` is always open (so tunnel health probes don't need
@@ -262,21 +298,23 @@ Thin FastAPI wrapper around `mlx_audio.stt.load(...).generate(path, language=...
    cached in a module-level dict keyed by model ID.
 2. On each request the uploaded audio is written to a `tempfile` in
    `$TMPDIR`, passed as a path to `stt_model.generate(path, language=lang)`,
-   and deleted in a `finally` block.
+   and deleted in a `finally` block. Cohere Transcribe 2 is also passed
+   `transcript_mode="clean"`, which leaves out fillers ("uh") and
+   repeated words. Its other mode, `verbatim`, keeps them.
 3. The returned `STTOutput` is shaped into whichever `response_format`
    the client asked for. `json` → `{"text": ...}`, `verbose_json` mirrors
    OpenAI's segment shape, `srt`/`vtt` are generated from
    `result.segments`.
 
 The model only loads once per process, so first-request latency is
-just inference (~0.7 s for a 35 s clip on an M-series Mac with the
-default Cohere model).
+just inference (about half a second for a 50 s clip on an M5 Max with
+the default Cohere model).
 
 ## Memory footprint
 
-Expect the server process to sit at roughly 4 GB with the default
-Cohere model loaded: about 3.9 GB of model weights resident in unified
-memory, plus a couple hundred MB of Python runtime. The footprint
+Expect the server process to sit at roughly 4.4 GB with the default
+Cohere model loaded: about 4.3 GB of model weights resident in unified
+memory, plus Python runtime. The footprint
 stays flat across requests because the server releases MLX's Metal
 buffer cache after every transcription. That cache is bounded only by
 a default limit near total system RAM, and variable-length audio means
@@ -297,15 +335,18 @@ A process climbing well past ~5 GB means the per-request
 
 ## Known limitations
 
-- Cohere Transcribe is ASR only — `/v1/audio/translations` is a
+- The Cohere models are ASR only — `/v1/audio/translations` is a
   pass-through that forces `language=en`.
-- `prompt` and `temperature` are accepted but ignored for the default
-  Cohere model. Other mlx-audio models may consume them (Whisper's
+- `prompt` and `temperature` are accepted but ignored for the Cohere
+  models. Other mlx-audio models may consume them (Whisper's
   `initial_prompt`, Qwen3-ASR's context field); wire-through requires
   a small patch to `server.py`.
-- No streaming; Cohere's `generate()` explicitly raises on `stream=True`.
-- 14 languages for the default Cohere model: en, fr, de, it, es, pt,
+- No streaming.
+- 14 languages for both Cohere models: en, fr, de, it, es, pt,
   el, nl, pl, zh, ja, ko, vi, ar. Switch models for other languages.
+- Cohere Transcribe 2 can time every word, but the server does not ask
+  for word timestamps. `srt`, `vtt` and `verbose_json` segments are the
+  model's ~35-second chunks.
 - `scripts/install-aliases.sh` writes to `~/.zshrc` or `~/.bashrc`.
   If you use fish, nushell, or any other shell, you'll need to install
   the alias by hand — the script handles bash and zsh only.
