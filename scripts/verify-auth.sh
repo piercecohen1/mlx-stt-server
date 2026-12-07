@@ -159,6 +159,7 @@ TEST_KEY_FILE=$(mktemp -t mlx-stt-test-key.XXXXXX)
 chmod 600 "$TEST_KEY_FILE"
 openssl rand -hex 32 > "$TEST_KEY_FILE"
 MLX_STT_API_KEY_FILE="$TEST_KEY_FILE" MLX_STT_REQUIRE_KEY=1 \
+MLX_STT_MAX_UPLOAD_MB=100 \
     python server.py --no-preload &
 SRV=$!
 sleep 1
@@ -196,6 +197,7 @@ curl -fsS -K "$AUTH_CONF" -X POST \
 
 # ---------------------------------------------------------------------------
 # 6. Upload size cap: 150 MB file → 413 from the ASGI middleware
+#    (step 4 started this server with a 100 MB cap)
 # ---------------------------------------------------------------------------
 BIGWAV=$(mktemp -t big.XXXXXX.wav)
 dd if=/dev/zero of="$BIGWAV" bs=1m count=150 >/dev/null 2>&1
